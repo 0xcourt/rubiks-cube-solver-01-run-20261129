@@ -301,6 +301,32 @@ function bfsSlice(): Uint8Array {
 }
 const sliceP = bfsSlice();
 const twistFlipP = bfsPair(2187, 2048, 18, CM.twist, CM.flip);
+// Pair tables for phase 1, MULTI-SOURCE: distance to the subgroup states
+// of the pair (slice<24, twist=0) / (slice<24, flip=0). Single-source
+// (slice=0) would overestimate and prune optimal paths.
+function bfsPairH(sizeA: number, sizeB: number, nMoves: number, tabA: Uint16Array, tabB: Uint16Array): Uint8Array {
+  const size = sizeA * sizeB;
+  const dist = new Uint8Array(size).fill(255);
+  const q = new Int32Array(size);
+  let head = 0;
+  let tail = 0;
+  for (let p = 0; p < 24; p++) { const s = p * sizeB; dist[s] = 0; q[tail++] = s; }
+  while (head < tail) {
+    const st = q[head++];
+    const d = dist[st] + 1;
+    const a = (st / sizeB) | 0;
+    const b = st - a * sizeB;
+    const ba = a * nMoves;
+    const bb = b * nMoves;
+    for (let m = 0; m < nMoves; m++) {
+      const t = tabA[ba + m] * sizeB + tabB[bb + m];
+      if (dist[t] === 255) { dist[t] = d; q[tail++] = t; }
+    }
+  }
+  return dist;
+}
+const sliceTwistP = bfsPairH(11880, 2187, 18, CM.slice, CM.twist);
+const sliceFlipP = bfsPairH(11880, 2048, 18, CM.slice, CM.flip);
 const cornerSliceP = bfsPair(40320, 24, 10, CM.corner, CM.slicePerm);
 const edgeSliceP = bfsPair(40320, 24, 10, CM.edge, CM.slicePerm);
 
@@ -530,6 +556,11 @@ const childTw = new Array(25);
 const childFl = new Array(25);
 const childSl = new Array(25);
 for (let i = 0; i < 25; i++) { childTw[i] = new Array(18); childFl[i] = new Array(18); childSl[i] = new Array(18); }
+const cntScratch = new Int32Array(13);
+const ordS = new Array(18);
+const cTwS = new Array(18);
+const cFlS = new Array(18);
+const cSlS = new Array(18);
 
 // Record a solution if it beats the current best, tightening the limit.
 // Returns nothing; the search continues (record-and-continue) so that the
@@ -553,26 +584,27 @@ function phase2(depth: number, p1Len: number, c: number, e: number, s: number, p
   // Pattern-database lookup: an exact distance <= 6. If the completed
   // solution beats the best, record it; either way this state needs no
   // deeper exploration (its exact distance is known).
-  const v = dbLookup(P2DB, (c * 40320 + e) * 24 + s);
-  if (v >= 0) {
-    const db = (v / 1000000) | 0;
-    if (depth + db <= maxD) {
-      let code = v - db * 1000000;
-      for (let k = 0; k < db; k++) {
-        const pi = code % 10;
-        code = (code / 10) | 0;
-        p2Path[depth + k] = P2MOVES[INV_PI[pi]];
-      }
-      record(p1Len, depth + db);
-    }
-    return false;
-  }
-  if (depth === maxD) return false;
-  // Not in the database: the true distance is > 6.
   const cs = c * 24 + s;
   const es = e * 24 + s;
   let h = cornerSliceP[cs] > edgeSliceP[es] ? cornerSliceP[cs] : edgeSliceP[es];
-  if (h < 7) h = 7;
+  if (h <= 6) {
+    const v = dbLookup(P2DB, (c * 40320 + e) * 24 + s);
+    if (v >= 0) {
+      const db = (v / 1000000) | 0;
+      if (depth + db <= maxD) {
+        let code = v - db * 1000000;
+        for (let k = 0; k < db; k++) {
+          const pi = code % 10;
+          code = (code / 10) | 0;
+          p2Path[depth + k] = P2MOVES[INV_PI[pi]];
+        }
+        record(p1Len, depth + db);
+      }
+      return false;
+    }
+    h = 7; // not in DB: true distance > 6
+  }
+  if (depth === maxD) return false;
   if (depth + h > maxD) return false;
   // Try the most promising moves first (smallest resulting heuristic).
   const ord = order2[depth];
@@ -586,14 +618,15 @@ function phase2(depth: number, p1Len: number, c: number, e: number, s: number, p
     const ne = EDGE_M[e * 10 + pi];
     const ns = SLICEP_M[s * 10 + pi];
     const ch = cornerSliceP[nc * 24 + ns] > edgeSliceP[ne * 24 + ns] ? cornerSliceP[nc * 24 + ns] : edgeSliceP[ne * 24 + ns];
+    if (depth + 1 + ch > maxD) continue;
     ord[n++] = ch * 16 + pi;
   }
-  for (let i = 1; i < n; i++) {
-    const t = ord[i];
-    let j = i - 1;
-    while (j >= 0 && ord[j] > t) { ord[j + 1] = ord[j]; j--; }
-    ord[j + 1] = t;
-  }
+  for (let k = 0; k < 13; k++) cntScratch[k] = 0;
+  for (let i = 0; i < n; i++) cntScratch[ord[i] >> 4]++;
+  let acc2 = 0;
+  for (let k = 0; k < 13; k++) { const c = cntScratch[k]; cntScratch[k] = acc2; acc2 += c; }
+  for (let i = 0; i < n; i++) { const t = ord[i]; ordS[cntScratch[t >> 4]++] = t; }
+  for (let i = 0; i < n; i++) ord[i] = ordS[i];
   for (let i = 0; i < n; i++) {
     const pi = ord[i] & 15;
     const m = P2MOVES[pi];
@@ -610,12 +643,16 @@ function phase1(depth: number, d1: number, tw: number, fl: number, sl: number, p
   // Cheap heuristic first: it is a lower bound, so if it already exceeds
   // the remaining depth the exact database distance cannot save the node.
   const tf0 = tw * 2048 + fl;
-  const h0 = twistFlipP[tf0] > sliceP[sl] ? twistFlipP[tf0] : sliceP[sl];
+  let h0 = twistFlipP[tf0];
+  const stw = sliceTwistP[sl * 2187 + tw];
+  if (stw > h0) h0 = stw;
+  const sfl = sliceFlipP[sl * 2048 + fl];
+  if (sfl > h0) h0 = sfl;
   if (depth + h0 > d1) return false;
   // Pattern-database lookup: an exact distance <= 4 to the subgroup (0 when
   // already in it). If the stored path fits within d1 and within the
   // current total limit, jump straight to the subgroup and try phase 2.
-  const v1 = dbLookup(P1DB, (tw * 2048 + fl) * 11880 + sl);
+  const v1 = h0 > 4 ? -1 : dbLookup(P1DB, (tw * 2048 + fl) * 11880 + sl);
   let h: number;
   if (v1 >= 0) {
     const db = (v1 / 2000000) | 0;
@@ -659,22 +696,27 @@ function phase1(depth: number, d1: number, tw: number, fl: number, sl: number, p
     const nfl = FLIP_M[fl * 18 + m];
     const nsl = SLICE_M[sl * 18 + m];
     const tf = ntw * 2048 + nfl;
-    const ch = twistFlipP[tf] > sliceP[nsl] ? twistFlipP[tf] : sliceP[nsl];
+    let ch = twistFlipP[tf];
+    const cstw = sliceTwistP[nsl * 2187 + ntw];
+    if (cstw > ch) ch = cstw;
+    const csfl = sliceFlipP[nsl * 2048 + nfl];
+    if (csfl > ch) ch = csfl;
+    if (depth + 1 + ch > d1) continue;
     cTw[n] = ntw; cFl[n] = nfl; cSl[n] = nsl;
     ord[n++] = ch * 32 + m;
   }
-  for (let i = 1; i < n; i++) {
+  // Counting sort by ch (0..12): linear, no O(n^2) insertion sort.
+  const cnt = cntScratch;
+  for (let k = 0; k < 13; k++) cnt[k] = 0;
+  for (let i = 0; i < n; i++) cnt[ord[i] >> 5]++;
+  let acc = 0;
+  for (let k = 0; k < 13; k++) { const c = cnt[k]; cnt[k] = acc; acc += c; }
+  for (let i = 0; i < n; i++) {
     const t = ord[i];
-    const tTw = cTw[i];
-    const tFl = cFl[i];
-    const tSl = cSl[i];
-    let j = i - 1;
-    while (j >= 0 && ord[j] > t) {
-      ord[j + 1] = ord[j]; cTw[j + 1] = cTw[j]; cFl[j + 1] = cFl[j]; cSl[j + 1] = cSl[j];
-      j--;
-    }
-    ord[j + 1] = t; cTw[j + 1] = tTw; cFl[j + 1] = tFl; cSl[j + 1] = tSl;
+    const p = cnt[t >> 5]++;
+    ordS[p] = t; cTwS[p] = cTw[i]; cFlS[p] = cFl[i]; cSlS[p] = cSl[i];
   }
+  for (let i = 0; i < n; i++) { ord[i] = ordS[i]; cTw[i] = cTwS[i]; cFl[i] = cFlS[i]; cSl[i] = cSlS[i]; }
   for (let i = 0; i < n; i++) {
     const m = ord[i] & 31;
     const f = (m / 3) | 0;
@@ -688,7 +730,7 @@ function phase1(depth: number, d1: number, tw: number, fl: number, sl: number, p
 // therefore the output - does not depend on wall-clock speed. At ~9M
 // nodes/s, 10 cubes cost at most ~22s of search plus ~2s of table building,
 // well inside the 60s wall budget.
-const PER_CUBE_NODES = 20000000;
+const PER_CUBE_NODES = 50000000;
 
 type CubeState = {
   id: string;
@@ -716,7 +758,7 @@ function solveCube(state: CubeState): void {
   curBestLen = 23;
   let spent = 0;
   let aborts = 0;
-  while (state.nextD1 <= curBestLen - 1 && spent < PER_CUBE_NODES && curBestLen > 15) {
+  while (state.nextD1 <= 12 && state.nextD1 <= curBestLen - 1 && spent < PER_CUBE_NODES && curBestLen > 15) {
     const d1 = state.nextD1;
     const before = curBestLen;
     nodes = 0;
@@ -730,12 +772,7 @@ function solveCube(state: CubeState): void {
       state.bestLen = curBestLen;
     }
     if (curBestLen < before) aborts = 0;
-    else if (aborted) {
-      aborts++;
-      if (aborts >= 2) break;
-    } else {
-      aborts = 0;
-    }
+    else if (aborted) { aborts++; } else { aborts = 0; }
   }
 }
 

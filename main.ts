@@ -723,6 +723,7 @@ function phase1(depth: number, d1: number, tw: number, fl: number, sl: number, p
   const cFl = childFl[depth];
   const cSl = childSl[depth];
   let n = 0;
+  const thr = d1 - depth - 1;
   for (let m = 0; m < 18; m++) {
     const f = (m / 3) | 0;
     if (f === prevFace) continue;
@@ -731,12 +732,16 @@ function phase1(depth: number, d1: number, tw: number, fl: number, sl: number, p
     const nfl = FLIP_M[fl * 18 + m];
     const nsl = SLICE_M[sl * 18 + m];
     const tf = ntw * 2048 + nfl;
-    let ch = twistFlipP[tf];
-    const cstw = sliceTwistP[nsl * 2187 + ntw];
-    if (cstw > ch) ch = cstw;
-    const csfl = sliceFlipP[nsl * 2048 + nfl];
-    if (csfl > ch) ch = csfl;
-    if (depth + 1 + ch > d1) continue;
+    // Prune-first: a child is kept only when every pair table is within
+    // the remaining depth, so the first table that exceeds the threshold
+    // already settles it (no need for the exact max of the other two).
+    const a = twistFlipP[tf];
+    if (a > thr) continue;
+    const b = sliceTwistP[nsl * 2187 + ntw];
+    if (b > thr) continue;
+    const c = sliceFlipP[nsl * 2048 + nfl];
+    if (c > thr) continue;
+    const ch = a > b ? (a > c ? a : c) : (b > c ? b : c);
     cTw[n] = ntw; cFl[n] = nfl; cSl[n] = nsl;
     ord[n++] = ch * 32 + m;
   }
@@ -767,6 +772,10 @@ function phase1(depth: number, d1: number, tw: number, fl: number, sl: number, p
 // on wall-clock speed. At ~9M nodes/s, 10 cubes cost at most ~22s of search
 // plus ~2s of table building, well inside the 60s wall budget.
 const PER_CUBE_NODES = 20000000;
+// Adaptive d1=13 budget: at most this many extra nodes per cube, and at
+// most this many across the whole run (cubes processed in id order).
+const D13_PER_CUBE = 12000000;
+let d13Remaining = 15000000;
 
 type CubeState = {
   id: string;
@@ -775,6 +784,7 @@ type CubeState = {
   best: number[] | null;
   bestLen: number;
   nextD1: number;
+  d1Max: number;
   tw0: number;
   fl0: number;
   sl0: number;
@@ -793,7 +803,7 @@ function solveCube(state: CubeState, budget: number, initBestLen: number): numbe
   curBestLen = initBestLen;
   let spent = 0;
   let aborts = 0;
-  while (state.nextD1 <= 12 && state.nextD1 <= curBestLen - 1 && spent < budget && curBestLen > 15) {
+  while (state.nextD1 <= state.d1Max && state.nextD1 <= curBestLen - 1 && spent < budget && curBestLen > 15) {
     const d1 = state.nextD1;
     const before = curBestLen;
     nodes = 0;
@@ -834,6 +844,7 @@ for (const id of readdirSync(I).sort()) {
       { rot: ROT_B, back: CONJ_B_INV },
     ];
     let remaining = PER_CUBE_NODES;
+    let bestAxis = 0;
     for (let a = 0; a < 3; a++) {
       if (remaining <= 0 || globalBestLen <= 15) break;
       const budget = Math.min(remaining, Math.ceil(remaining / (3 - a)));
@@ -845,11 +856,43 @@ for (const id of readdirSync(I).sort()) {
         best: null,
         bestLen: 23,
         nextD1: 0,
+        d1Max: 12,
         tw0: twistEncode(axStart.co),
         fl0: flipEncode(axStart.eo),
         sl0: sliceEncode(axStart.ep),
       };
       remaining -= solveCube(state, budget, globalBestLen);
+      if (state.best !== null && state.bestLen < globalBestLen) {
+        globalBestLen = state.bestLen;
+        bestAxis = a;
+        globalBest = axes[a].back === null
+          ? state.best
+          : state.best.map((m) => (axes[a].back as number[])[m]);
+      }
+    }
+    // Adaptive phase-1 depth 13 for the hardest cubes (best still >= 20):
+    // one extra depth level on the axis that produced the best solution so
+    // far. The d1=13 tree is ~10x the d1=12 tree, so it is capped by a
+    // fixed node budget (deterministic, shared across cubes in id order)
+    // to keep the total run inside the wall-clock budget.
+    if (globalBestLen >= 20 && d13Remaining > 0) {
+      const a = bestAxis;
+      const budget = Math.min(d13Remaining, D13_PER_CUBE);
+      const axStart = axes[a].rot === null ? start : conjState(start, axes[a].rot);
+      const state: CubeState = {
+        id,
+        facelets,
+        start: axStart,
+        best: null,
+        bestLen: 23,
+        nextD1: 13,
+        d1Max: 13,
+        tw0: twistEncode(axStart.co),
+        fl0: flipEncode(axStart.eo),
+        sl0: sliceEncode(axStart.ep),
+      };
+      const spent = solveCube(state, budget, globalBestLen);
+      d13Remaining -= spent;
       if (state.best !== null && state.bestLen < globalBestLen) {
         globalBestLen = state.bestLen;
         globalBest = axes[a].back === null

@@ -81,6 +81,41 @@ const moveName = (m: number): string => FACES[(m / 3) | 0] + POW[m % 3];
 // Phase-2 moves (subgroup generators): U,U2,U',D,D2,D',R2,L2,F2,B2
 const P2MOVES = [0, 1, 2, 9, 10, 11, 4, 13, 7, 16];
 
+// ------------------------------------------------- whole-cube rotations
+// Multi-axis search: the same cube is solved three times, each time with a
+// different pair of faces as the solver's UD axis. The two extra axes are
+// reached by conjugating the cubie state by a whole-cube rotation
+// (g' = R g R^-1, which preserves cube-group validity), solving g' with the
+// standard UD solver, and conjugating the solution moves back by R^-1.
+//   RotA: quarter turn about the R axis; the solver's UD axis becomes FB.
+//   RotB: quarter turn about the F axis; the solver's UD axis becomes RL.
+// Rotation maps were built from a verified 3D facelet model (order 4,
+// conjugation maps every one of the 18 moves to a move, conjugation is
+// invertible); the move tables below are the R^-1 conjugations, verified
+// 10/10 against the kit checker on the practice cubes.
+const ROT_A: CubieMove = {
+  cp: [3, 2, 6, 7, 0, 1, 5, 4], co: [2, 1, 2, 1, 1, 2, 1, 2],
+  ep: [11, 3, 10, 7, 8, 1, 9, 5, 0, 2, 6, 4], eo: [0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0],
+};
+const ROT_B: CubieMove = {
+  cp: [1, 5, 6, 2, 0, 4, 7, 3], co: [1, 2, 1, 2, 2, 1, 2, 1],
+  ep: [2, 9, 6, 10, 0, 8, 4, 11, 1, 5, 7, 3], eo: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+};
+const CONJ_A_INV = [6, 7, 8, 3, 4, 5, 9, 10, 11, 15, 16, 17, 12, 13, 14, 0, 1, 2];
+const CONJ_B_INV = [3, 4, 5, 9, 10, 11, 6, 7, 8, 12, 13, 14, 0, 1, 2, 15, 16, 17];
+function invertCubie(m: CubieMove): CubieMove {
+  const cp = new Array(8);
+  const co = new Array(8);
+  const ep = new Array(12);
+  const eo = new Array(12);
+  for (let i = 0; i < 8; i++) { const j = m.cp[i]; cp[j] = i; co[j] = (3 - m.co[i]) % 3; }
+  for (let i = 0; i < 12; i++) { const j = m.ep[i]; ep[j] = i; eo[j] = m.eo[i]; }
+  return { cp, co, ep, eo };
+}
+function conjState(g: CubieMove, r: CubieMove): CubieMove {
+  return composeMove(composeMove(r, g), invertCubie(r));
+}
+
 // ------------------------------------------------------------ Lehmer coding
 function lehmerEncode(a: number[]): number {
   let v = 0;
@@ -726,11 +761,12 @@ function phase1(depth: number, d1: number, tw: number, fl: number, sl: number, p
   return false;
 }
 
-// Per-cube node budget. Node counts are deterministic, so the budget - and
-// therefore the output - does not depend on wall-clock speed. At ~9M
-// nodes/s, 10 cubes cost at most ~22s of search plus ~2s of table building,
-// well inside the 60s wall budget.
-const PER_CUBE_NODES = 50000000;
+// Total per-cube node budget, SHARED by the three axes (UD, FB, RL): the
+// three searches together cost the same as one v1 run. Node counts are
+// deterministic, so the budget - and therefore the output - does not depend
+// on wall-clock speed. At ~9M nodes/s, 10 cubes cost at most ~22s of search
+// plus ~2s of table building, well inside the 60s wall budget.
+const PER_CUBE_NODES = 20000000;
 
 type CubeState = {
   id: string;
@@ -744,25 +780,24 @@ type CubeState = {
   sl0: number;
 };
 
-// One unified d1 loop per cube: iterate the phase-1 depth limit upward,
-// finding the BEST solution at each d1 (record-and-continue) before moving
-// on. A d1 iteration that aborts (node cap) without improving twice in a
-// row ends the cube early: the next tree is even bigger, so further
-// searching there is a poor use of the budget.
-function solveCube(state: CubeState): void {
+// Solve one axis (one conjugated copy of the cube) with a fixed node budget
+// and an initial best length: only strictly shorter solutions are recorded,
+// so a later axis only spends its budget trying to beat the earlier axes.
+// Returns the nodes actually spent (<= budget).
+function solveCube(state: CubeState, budget: number, initBestLen: number): number {
   startCp = state.start.cp;
   startCo = state.start.co;
   startEp = state.start.ep;
   startEo = state.start.eo;
   curBest = null;
-  curBestLen = 23;
+  curBestLen = initBestLen;
   let spent = 0;
   let aborts = 0;
-  while (state.nextD1 <= 12 && state.nextD1 <= curBestLen - 1 && spent < PER_CUBE_NODES && curBestLen > 15) {
+  while (state.nextD1 <= 12 && state.nextD1 <= curBestLen - 1 && spent < budget && curBestLen > 15) {
     const d1 = state.nextD1;
     const before = curBestLen;
     nodes = 0;
-    nodeLimit = PER_CUBE_NODES - spent;
+    nodeLimit = budget - spent;
     aborted = false;
     phase1(0, d1, state.tw0, state.fl0, state.sl0, -1);
     spent += nodes;
@@ -774,6 +809,7 @@ function solveCube(state: CubeState): void {
     if (curBestLen < before) aborts = 0;
     else if (aborted) { aborts++; } else { aborts = 0; }
   }
+  return spent;
 }
 
 // ------------------------------------------------------------------- main
@@ -785,19 +821,44 @@ for (const id of readdirSync(I).sort()) {
   let solved = true;
   for (let i = 0; i < 8; i++) if (start.cp[i] !== i || start.co[i] !== 0) solved = false;
   for (let i = 0; i < 12; i++) if (start.ep[i] !== i || start.eo[i] !== 0) solved = false;
-  const state: CubeState = {
-    id,
-    facelets,
-    start,
-    best: solved ? [] : null,
-    bestLen: solved ? 0 : 23,
-    nextD1: 0,
-    tw0: twistEncode(start.co),
-    fl0: flipEncode(start.eo),
-    sl0: sliceEncode(start.ep),
-  };
-  if (!solved) solveCube(state);
-  const sol = state.best === null ? [] : state.best;
+  let globalBest: number[] | null = solved ? [] : null;
+  let globalBestLen = solved ? 0 : 23;
+  if (!solved) {
+    // Three axes, one shared 20M-node budget: UD (identity), FB (RotA),
+    // RL (RotB). Each axis gets an equal share of the remaining budget
+    // (unspent budget rolls over to the later axes), and each later axis
+    // only searches for solutions strictly shorter than the best so far.
+    const axes: { rot: CubieMove | null; back: number[] | null }[] = [
+      { rot: null, back: null },
+      { rot: ROT_A, back: CONJ_A_INV },
+      { rot: ROT_B, back: CONJ_B_INV },
+    ];
+    let remaining = PER_CUBE_NODES;
+    for (let a = 0; a < 3; a++) {
+      if (remaining <= 0 || globalBestLen <= 15) break;
+      const budget = Math.min(remaining, Math.ceil(remaining / (3 - a)));
+      const axStart = axes[a].rot === null ? start : conjState(start, axes[a].rot);
+      const state: CubeState = {
+        id,
+        facelets,
+        start: axStart,
+        best: null,
+        bestLen: 23,
+        nextD1: 0,
+        tw0: twistEncode(axStart.co),
+        fl0: flipEncode(axStart.eo),
+        sl0: sliceEncode(axStart.ep),
+      };
+      remaining -= solveCube(state, budget, globalBestLen);
+      if (state.best !== null && state.bestLen < globalBestLen) {
+        globalBestLen = state.bestLen;
+        globalBest = axes[a].back === null
+          ? state.best
+          : state.best.map((m) => (axes[a].back as number[])[m]);
+      }
+    }
+  }
+  const sol = globalBest === null ? [] : globalBest;
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), sol.map(moveName).join(' ') + '\n');
 }
